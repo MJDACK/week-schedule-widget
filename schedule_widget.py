@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 Week Schedule Widget —— 贴在桌面上的周课表/日程挂件。
@@ -1139,24 +1139,47 @@ class WeekWidget:
         except Exception:
             pass
 
+    def _candidate_dirs(self):
+        """按顺序试：文档 → 桌面 → 临时目录 → 数据文件所在目录"""
+        home = os.path.expanduser("~")
+        out = [self._docs_dir(),
+               os.path.join(home, "Desktop"),
+               os.environ.get("TEMP") or os.environ.get("TMP") or "",
+               os.path.dirname(os.path.abspath(self.data_path))]
+        seen, uniq = set(), []
+        for d in out:
+            if d and os.path.isdir(d) and d.lower() not in seen:
+                seen.add(d.lower())
+                uniq.append(d)
+        return uniq
+
     def quick_export_ics(self):
-        """不弹保存框，直接存到「文档」，名字带时间戳"""
+        """不弹保存框：依次试几个目录，第一个能写的就用"""
         doc = self.data or load_json(self.data_path)
         if not doc:
             return None
-        name = datetime.datetime.now().strftime("课表_%Y%m%d-%H%M.ics")
-        path = os.path.join(self._docs_dir(), name)
         text, count = build_ics(doc)
-        try:
-            with open(path, "w", encoding="utf-8", newline="") as f:
-                f.write(text)
-        except Exception as exc:  # noqa: BLE001
-            self._log_export(f"quick 失败 {path}  {exc!r}")
-            messagebox.showerror("导出失败", f"{path}\n{exc}", parent=self.root)
-            return None
-        self._log_export(f"quick ok {path} ({count} 个)")
-        messagebox.showinfo("已导出", f"{count} 个事件：\n{path}", parent=self.root)
-        return path
+        name = datetime.datetime.now().strftime("课表_%Y%m%d-%H%M.ics")
+        tried = []
+        for d in self._candidate_dirs():
+            path = os.path.join(d, name)
+            try:
+                with open(path, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+            except Exception as exc:  # noqa: BLE001
+                tried.append(f"{path} -> {exc.__class__.__name__}: {exc}")
+                continue
+            self._log_export(f"quick ok {path} ({count} 个)")
+            if tried:
+                self._log_export("quick 跳过的位置: " + " | ".join(tried))
+            messagebox.showinfo("已导出", f"{count} 个事件：\n{path}", parent=self.root)
+            return path
+        self._log_export("quick 全部失败: " + " | ".join(tried))
+        messagebox.showerror(
+            "导出失败",
+            "这些位置都写不进去：\n" + "\n".join(tried[:4]),
+            parent=self.root)
+        return None
 
     def export_ics(self, ask=True):
         doc = self.data or load_json(self.data_path)
@@ -1182,15 +1205,20 @@ class WeekWidget:
             self._log_export(f"ics ok  {path}  ({count} 个)")
         except (PermissionError, OSError) as exc:
             self._log_export(f"ics 失败 {path}  {exc!r}")
-            # 写不进去就自动改存到「文档」，别让人卡在权限弹窗上
-            fallback = os.path.join(self._docs_dir(),
-                                    os.path.basename(path) or "课表.ics")
-            try:
-                with open(fallback, "w", encoding="utf-8", newline="") as f:
-                    f.write(text)
-            except Exception as exc2:  # noqa: BLE001
-                self._log_export(f"ics 回退也失败 {fallback}  {exc2!r}")
-                messagebox.showerror("导出失败", f"{path}\n{exc2}", parent=self.root)
+            # 写不进去就按顺序换地方，别让人卡在权限弹窗上
+            name = os.path.basename(path) or "课表.ics"
+            fallback = None
+            for d in self._candidate_dirs():
+                cand = os.path.join(d, name)
+                try:
+                    with open(cand, "w", encoding="utf-8", newline="") as f:
+                        f.write(text)
+                    fallback = cand
+                    break
+                except Exception as exc2:  # noqa: BLE001
+                    self._log_export(f"ics 回退失败 {cand}  {exc2!r}")
+            if fallback is None:
+                messagebox.showerror("导出失败", f"{path}\n{exc}", parent=self.root)
                 return None
             st = load_state()
             st["ics_path"] = fallback
