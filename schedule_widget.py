@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 Week Schedule Widget —— 贴在桌面上的周课表/日程挂件。
@@ -1129,6 +1129,15 @@ class WeekWidget:
             path = os.path.join(self._docs_dir(), "课表.ics")
         return path
 
+    def _log_export(self, msg):
+        try:
+            path = os.path.join(os.path.dirname(CFG), "export.log")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n")
+        except Exception:
+            pass
+
     def export_ics(self, ask=True):
         doc = self.data or load_json(self.data_path)
         if not doc:
@@ -1150,13 +1159,27 @@ class WeekWidget:
                 os.makedirs(d, exist_ok=True)
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(text)
-        except PermissionError:
-            hint = os.path.join(self._docs_dir(), os.path.basename(path) or "课表.ics")
-            messagebox.showerror(
-                "导出失败",
-                f"没有权限写到：\n{path}\n\n换个位置试试，比如：\n{hint}",
+            self._log_export(f"ics ok  {path}  ({count} 个)")
+        except (PermissionError, OSError) as exc:
+            self._log_export(f"ics 失败 {path}  {exc!r}")
+            # 写不进去就自动改存到「文档」，别让人卡在权限弹窗上
+            fallback = os.path.join(self._docs_dir(),
+                                    os.path.basename(path) or "课表.ics")
+            try:
+                with open(fallback, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+            except Exception as exc2:  # noqa: BLE001
+                self._log_export(f"ics 回退也失败 {fallback}  {exc2!r}")
+                messagebox.showerror("导出失败", f"{path}\n{exc2}", parent=self.root)
+                return None
+            st = load_state()
+            st["ics_path"] = fallback
+            save_state(st)
+            messagebox.showinfo(
+                "已改存到「文档」",
+                f"原位置写不进去：\n{path}\n\n已改存到：\n{fallback}",
                 parent=self.root)
-            return None
+            return fallback
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("导出失败", str(exc), parent=self.root)
             return None
