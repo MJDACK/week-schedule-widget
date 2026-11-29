@@ -582,6 +582,7 @@ class WeekWidget:
         self.menu.add_command(label="设置…", command=self.open_settings)
         self.menu.add_command(label="导出图片…", command=self.export_image)
         self.menu.add_command(label="导出 .ics…", command=self.export_ics)
+        self.menu.add_command(label="快速导出 .ics（存到文档）", command=self.quick_export_ics)
         self.menu.add_separator()
         self.menu.add_command(label="上一周", command=lambda: self.shift_week(-1))
         self.menu.add_command(label="下一周", command=lambda: self.shift_week(1))
@@ -1137,6 +1138,25 @@ class WeekWidget:
                 f.write(f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n")
         except Exception:
             pass
+
+    def quick_export_ics(self):
+        """不弹保存框，直接存到「文档」，名字带时间戳"""
+        doc = self.data or load_json(self.data_path)
+        if not doc:
+            return None
+        name = datetime.datetime.now().strftime("课表_%Y%m%d-%H%M.ics")
+        path = os.path.join(self._docs_dir(), name)
+        text, count = build_ics(doc)
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        except Exception as exc:  # noqa: BLE001
+            self._log_export(f"quick 失败 {path}  {exc!r}")
+            messagebox.showerror("导出失败", f"{path}\n{exc}", parent=self.root)
+            return None
+        self._log_export(f"quick ok {path} ({count} 个)")
+        messagebox.showinfo("已导出", f"{count} 个事件：\n{path}", parent=self.root)
+        return path
 
     def export_ics(self, ask=True):
         doc = self.data or load_json(self.data_path)
