@@ -1092,13 +1092,41 @@ class WeekWidget:
         self.settings = SettingsWindow(self)
 
 
+    def _docs_dir(self):
+        home = os.path.expanduser("~")
+        docs = os.path.join(home, "Documents")
+        return docs if os.path.isdir(docs) else home
+
+    def _in_profile(self, d):
+        """只认当前用户目录下的位置，别往 Program Files、网盘目录里写"""
+        try:
+            home = os.path.realpath(os.path.expanduser("~")).lower()
+            return os.path.realpath(d).lower().startswith(home)
+        except Exception:
+            return False
+
+    def _writable(self, d):
+        """真去写一个临时文件判断，别信 os.access（Windows 上不准）"""
+        probe = os.path.join(d, ".weekcard_write_test")
+        try:
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write("x")
+            os.remove(probe)
+            return True
+        except Exception:
+            return False
+
     def default_ics_path(self):
         st = load_state()
         path = st.get("ics_path")
+        # 上次的目录要满足：存在、在当前用户目录下、真能写；否则退回「文档」
+        if path:
+            d = os.path.dirname(path)
+            if (not d or not os.path.isdir(d) or not self._in_profile(d)
+                    or not self._writable(d)):
+                path = None
         if not path:
-            home = os.path.expanduser("~")
-            docs = os.path.join(home, "Documents")
-            path = os.path.join(docs if os.path.isdir(docs) else home, "课表.ics")
+            path = os.path.join(self._docs_dir(), "课表.ics")
         return path
 
     def export_ics(self, ask=True):
@@ -1111,15 +1139,24 @@ class WeekWidget:
             path = filedialog.asksaveasfilename(
                 parent=self.root, title="导出 .ics", defaultextension=".ics",
                 initialfile=os.path.basename(path),
-                initialdir=os.path.dirname(path) or os.path.expanduser("~"),
+                initialdir=os.path.dirname(path) or self._docs_dir(),
                 filetypes=[("iCalendar", "*.ics")])
             if not path:
                 return None
         try:
             text, count = build_ics(doc)
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            d = os.path.dirname(path)
+            if d:
+                os.makedirs(d, exist_ok=True)
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(text)
+        except PermissionError:
+            hint = os.path.join(self._docs_dir(), os.path.basename(path) or "课表.ics")
+            messagebox.showerror(
+                "导出失败",
+                f"没有权限写到：\n{path}\n\n换个位置试试，比如：\n{hint}",
+                parent=self.root)
+            return None
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("导出失败", str(exc), parent=self.root)
             return None
@@ -1133,6 +1170,11 @@ class WeekWidget:
     def default_export_path(self):
         st = load_state()
         path = st.get("export_path")
+        if path:
+            d = os.path.dirname(path)
+            if (not d or not os.path.isdir(d) or not self._in_profile(d)
+                    or not self._writable(d)):
+                path = None
         if not path:
             pics = os.path.join(os.path.expanduser("~"), "Pictures")
             path = os.path.join(pics if os.path.isdir(pics) else os.path.expanduser("~"),
