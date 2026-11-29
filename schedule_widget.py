@@ -528,6 +528,8 @@ class WeekWidget:
         self._conf = 0
         self._hit = []
         self.tip = None
+        self.tip_title = None
+        self.tip_body = None
 
         self.load()
         self.tick()
@@ -783,36 +785,49 @@ class WeekWidget:
             d = ""
         cats = self.theme["categories"]
         cat = cats.get(ev.get("category", ""), {}).get("label", "")
-        lines = [ev["title"], f"{d} {day} {ev['start']} – {ev['end']}"]
+
+        title = ev["title"]
+        body = [f"{d} {day}  {ev['start']} – {ev['end']}"]
         if ev.get("place"):
-            lines.append(ev["place"])
-        meta = " · ".join(x for x in [cat, f"{wk.get('label', '')}"] if x)
+            body.append(ev["place"])
+        meta = " · ".join(x for x in [cat, wk.get("label", "")] if x)
         if meta:
-            lines.append(meta)
-        text = "\n".join(lines)
+            body.append(meta)
 
         if self.tip is not None:
             try:
-                self.tip.label.configure(text=text)
-                self.tip.geometry(f"+{e.x_root + 16}+{e.y_root + 14}")
+                self.tip_title.configure(text=title)
+                self.tip_body.configure(text="\n".join(body))
+                self.tip.geometry(f"+{e.x_root + 18}+{e.y_root + 16}")
                 return
             except Exception:
                 self.tip = None
+
         tw = tk.Toplevel(self.root)
         tw.overrideredirect(True)
         tw.attributes("-topmost", True)
         try:
-            tw.attributes("-alpha", 0.97)
+            tw.attributes("-alpha", 0.98)
         except Exception:
             pass
-        frame = tk.Frame(tw, bg=self.theme["ink"], padx=1, pady=1)
-        frame.pack()
-        tw.label = tk.Label(frame, text=text, justify="left", bg="#ffffff",
-                            fg=self.theme["ink"], font=(FONT, -11),
-                            padx=9, pady=6, anchor="w")
-        tw.label.pack()
-        tw.geometry(f"+{e.x_root + 16}+{e.y_root + 14}")
-        self.tip = tw
+        outer = tk.Frame(tw, bg=self.theme["border"], padx=2, pady=2)
+        outer.pack()
+        W = self.size()[0]
+        t_size = max(15, round(W * 0.024))
+        b_size = max(12, round(W * 0.018))
+        pad = max(8, round(W * 0.018))
+        inner = tk.Frame(outer, bg="#ffffff", padx=pad, pady=max(6, pad - 2))
+        inner.pack()
+        tw.tip_title = tk.Label(inner, text=title, justify="left", anchor="w",
+                                bg="#ffffff", fg=self.theme["ink"],
+                                font=(FONT, -t_size, "bold"))
+        tw.tip_title.pack(anchor="w")
+        tw.tip_body = tk.Label(inner, text="\n".join(body), justify="left", anchor="w",
+                               bg="#ffffff", fg="#4b5a72",
+                               font=(FONT, -b_size), pady=max(2, round(W * 0.005)))
+        tw.tip_body.pack(anchor="w")
+        tw.geometry(f"+{e.x_root + 18}+{e.y_root + 16}")
+        self.tip, self.tip_title, self.tip_body = tw, tw.tip_title, tw.tip_body
 
     def hide_tip(self):
         if self.tip is not None:
@@ -821,6 +836,8 @@ class WeekWidget:
             except Exception:
                 pass
             self.tip = None
+            self.tip_title = None
+            self.tip_body = None
 
     def on_press(self, e):
         W, H = self.size()
@@ -844,12 +861,15 @@ class WeekWidget:
                                f"{max(MIN_H, h0 + e.y_root - y0)}")
 
     def on_release(self, _e):
-        if self.mode:
-            self.state.update(x=self.root.winfo_x(), y=self.root.winfo_y(),
-                              w=self.root.winfo_width(), h=self.root.winfo_height())
-            save_state(self.state)
-            self.mode = None
-            self.draw()
+        if not self.mode:
+            return
+        # 只有真的拖过右下角才改尺寸，避免启动时的杂散事件把尺寸写坏
+        if self.mode == "resize":
+            self.state.update(w=self.root.winfo_width(), h=self.root.winfo_height())
+        self.state.update(x=self.root.winfo_x(), y=self.root.winfo_y())
+        save_state(self.state)
+        self.mode = None
+        self.draw()
 
     def on_wheel(self, e):
         self.shift_week(-1 if e.delta > 0 else 1)
