@@ -181,3 +181,36 @@ MIT，见 [LICENSE](LICENSE)。
 | 鼠标移动 | 只在光标形态变化时才调 Tk；悬停卡片只在切换到另一块时重建 |
 
 要点：空闲时不重绘、拖动时降级绘制、事件合并，所以长期挂着基本不占 CPU，也不会有周期性卡顿。
+
+## Windows 可执行文件
+
+仓库里不带二进制，自己编一下就行（Windows 自带 C# 编译器，不用装别的东西）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+生成两个 7 KB 的小 exe：
+
+| 文件 | 作用 |
+| --- | --- |
+| WeekCard.exe | 启动器。找到 Python → 拉起 schedule_widget.py；同一个数据文件只跑一个实例，重复点不会开两个窗口 |
+| Uninstall.exe | 卸载器。关掉正在跑的挂件、删开机自启、可选删课表数据和窗口设置；带 /S 参数静默执行 |
+
+### 启动器怎么找 Python
+
+依次尝试：
+
+1. 同目录 untime\pythonw.exe（便携版把 Python 放这里就行）
+2. 同目录 python_path.txt 第一行写的路径（最省事的指定方式）
+3. 注册表 Software\Python\PythonCore\*\InstallPath
+4. 常见安装位置：%LOCALAPPDATA%\Programs\Python\Python*、%APPDATA%\uv\python\*、C:\Python3*
+
+找不到会弹窗提示。WeekCard.exe "D:\some\data.json" 可以指定数据文件。
+
+### 卸载器做了什么
+
+1. 结束正在运行的挂件进程
+2. 删注册表里的开机自启
+3. 问你要不要删 data.json 和窗口设置（/S 时都保留）
+4. 删程序目录——**但如果目录里有 .git，会保留不动**，免得把源码仓库一起删了

@@ -1445,10 +1445,28 @@ def setup_dpi():
         pass
 
 
+_MUTEX = None
+
+
+def single_instance(data_path):
+    """同一个数据文件只允许一个挂件进程；换数据文件则互不影响"""
+    global _MUTEX
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    import hashlib
+    key = hashlib.md5(os.path.abspath(data_path).encode("utf-8")).hexdigest()[:10]
+    kernel32 = ctypes.windll.kernel32
+    _MUTEX = kernel32.CreateMutexW(None, False, "Local\\WeekCard_" + key)
+    return kernel32.GetLastError() != 183      # ERROR_ALREADY_EXISTS
+
+
 def main():
     path = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_DATA
     if not os.path.exists(path) and os.path.exists(EXAMPLE_DATA):
         path = EXAMPLE_DATA
+    if not single_instance(path):
+        return
     WeekWidget(path).run()
 
 

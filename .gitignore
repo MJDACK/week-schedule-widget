@@ -3,6 +3,11 @@ data.json
 my-*.json
 *.local.json
 
+# 构建产物
+dist/
+*.exe
+python_path.txt
+
 # Python
 __pycache__/
 *.py[cod]
