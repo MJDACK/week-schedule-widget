@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 Week Schedule Widget —— 贴在桌面上的周课表/日程挂件。
@@ -1214,7 +1214,7 @@ class SettingsWindow(tk.Toplevel):
         self.attributes("-topmost", True)
         self.transient(app.root)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"780x676+{(sw - 780) // 2}+{max(24, (sh - 676) // 4)}")
+        self.geometry(f"830x676+{max(0, (sw - 830) // 2)}+{max(24, (sh - 676) // 4)}")
 
         self.doc = normalize_doc(load_json(app.data_path)) or {
             "owner": "", "weeks": [{"label": "", "start": str(datetime.date.today()),
@@ -1301,7 +1301,7 @@ class SettingsWindow(tk.Toplevel):
         ttk.Separator(extra, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Label(extra, text="导出路径").pack(side="left")
         self.v_export = tk.StringVar(value=self.app.default_export_path())
-        ttk.Entry(extra, textvariable=self.v_export, width=26).pack(side="left", padx=4)
+        ttk.Entry(extra, textvariable=self.v_export, width=30).pack(side="left", padx=4)
         ttk.Button(extra, text="浏览…", command=self.pick_export_path).pack(side="left")
         ttk.Button(extra, text="导出图片", command=self.export_now).pack(side="left", padx=(6, 0))
         ttk.Button(extra, text="导出 .ics",
