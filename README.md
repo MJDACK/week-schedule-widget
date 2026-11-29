@@ -76,6 +76,7 @@ python schedule_widget.py my-week.json
 ### 其他设置
 
 - **开机自启动**：勾上就写进注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，取消勾选会删掉该项；非 Windows 平台该勾选框不可用
+- **滚轮切换周**：不想要滚轮翻周就取消勾选，之后只能用右键菜单切换
 - **导出路径**：默认 `图片\课表.png`，可改；点「立即导出」按这个路径存一张 PNG，右键菜单的「导出图片…」也会以它为默认位置
 
 导出是用 GDI 把窗口画到内存位图，再手写 PNG（zlib + struct），所以**不需要 Pillow**；图片是窗口本身的分辨率，拉伸窗口越大图越大。

@@ -518,13 +518,14 @@ class WeekWidget:
         self.canvas.bind("<Motion>", self.on_hover)
         self.canvas.bind("<Leave>", lambda e: self.hide_tip())
         self.canvas.bind("<MouseWheel>", self.on_wheel)
-        self.canvas.bind("<Button-4>", lambda e: self.shift_week(-1))
-        self.canvas.bind("<Button-5>", lambda e: self.shift_week(1))
+        self.canvas.bind("<Button-4>", lambda e: self.wheel and self.shift_week(-1))
+        self.canvas.bind("<Button-5>", lambda e: self.wheel and self.shift_week(1))
         self.canvas.bind("<Configure>", lambda e: self.draw())
 
         self.mode = None
         self.origin = None
         self.theme = DEFAULT_THEME
+        self.wheel = bool(self.state.get("wheel_switch", True))
         self._conf = 0
         self._hit = []
         self.tip = None
@@ -872,6 +873,8 @@ class WeekWidget:
         self.draw()
 
     def on_wheel(self, e):
+        if not self.wheel:
+            return
         self.shift_week(-1 if e.delta > 0 else 1)
 
     def toggle_top(self):
@@ -1029,10 +1032,13 @@ class SettingsWindow(tk.Toplevel):
         ttk.Checkbutton(extra, text="开机自启动", variable=self.v_auto,
                         state=("normal" if sys.platform == "win32" else "disabled")
                         ).pack(side="left")
+        self.v_wheel = tk.BooleanVar(value=self.app.wheel)
+        ttk.Checkbutton(extra, text="滚轮切换周", variable=self.v_wheel).pack(
+            side="left", padx=(12, 0))
         ttk.Separator(extra, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Label(extra, text="导出路径").pack(side="left")
         self.v_export = tk.StringVar(value=self.app.default_export_path())
-        ttk.Entry(extra, textvariable=self.v_export, width=42).pack(side="left", padx=4)
+        ttk.Entry(extra, textvariable=self.v_export, width=34).pack(side="left", padx=4)
         ttk.Button(extra, text="浏览…", command=self.pick_export_path).pack(side="left")
         ttk.Button(extra, text="立即导出", command=self.export_now).pack(side="left", padx=6)
 
@@ -1186,12 +1192,14 @@ class SettingsWindow(tk.Toplevel):
         if sys.platform == "win32" and bool(self.v_auto.get()) != autostart_enabled():
             if not set_autostart(bool(self.v_auto.get())):
                 messagebox.showwarning("开机自启", "写注册表失败，可能需要权限", parent=self)
-        # 导出路径
+        # 导出路径 / 滚轮开关
+        st = load_state()
         p = self.v_export.get().strip()
         if p:
-            st = load_state()
             st["export_path"] = p
-            save_state(st)
+        st["wheel_switch"] = bool(self.v_wheel.get())
+        save_state(st)
+        self.app.wheel = bool(self.v_wheel.get())
 
         for w in self.doc["weeks"]:
             try:
