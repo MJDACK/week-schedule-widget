@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 Week Schedule Widget —— 贴在桌面上的周课表/日程挂件。
@@ -28,6 +28,7 @@ import os
 import re
 import struct
 import sys
+import time
 import zlib
 
 import tkinter as tk
@@ -581,6 +582,7 @@ class WeekWidget:
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="设置…", command=self.open_settings)
         self.menu.add_command(label="导出图片…", command=self.export_image)
+        self.menu.add_command(label="导出图片（选比例）…", command=self.export_image_with_ratio)
         self.menu.add_command(label="导出 .ics…", command=self.export_ics)
         self.menu.add_command(label="快速导出 .ics（存到文档）", command=self.quick_export_ics)
         self.menu.add_separator()
@@ -1252,10 +1254,61 @@ class WeekWidget:
                                 "课表.png")
         return path
 
-    def export_image(self, ask=True):
+    # 导出用的尺寸预设（长边固定，比例跟手机常见的几种对上）
+    EXPORT_PRESETS = [
+        ("当前窗口", None),
+        ("1:1 方图 1440×1440", (1440, 1440)),
+        ("4:5 竖图 1200×1500", (1200, 1500)),
+        ("9:16 竖图 1080×1920", (1080, 1920)),
+        ("16:9 横图 1920×1080", (1920, 1080)),
+    ]
+
+    def export_image_with_ratio(self):
+        """选一个比例再导出：临时把窗口调成目标尺寸，截完再还原"""
+        win = tk.Toplevel(self.root)
+        win.title("导出图片")
+        win.configure(bg="#f7f9fc")
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+        frm = ttk.Frame(win, padding=16)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="导出尺寸").grid(row=0, column=0, sticky="w", pady=4)
+        v = tk.StringVar(value=self.EXPORT_PRESETS[1][0])
+        cb = ttk.Combobox(frm, textvariable=v, state="readonly", width=24,
+                          values=[p[0] for p in self.EXPORT_PRESETS])
+        cb.grid(row=0, column=1, pady=4, padx=(8, 0))
+        ttk.Label(frm, text="导出后会恢复原来的窗口大小",
+                  foreground="#8b97a8").grid(row=1, column=0, columnspan=2,
+                                             sticky="w", pady=(6, 2))
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, columnspan=2, pady=(10, 0))
+        result = {"size": "cancel"}
+
+        def ok():
+            result["size"] = v.get()
+            win.destroy()
+
+        ttk.Button(btns, text="导出", command=ok).pack(side="left")
+        ttk.Button(btns, text="取消", command=win.destroy).pack(side="left", padx=8)
+        win.update_idletasks()
+        x = self.root.winfo_x() + (self.root.winfo_width() - win.winfo_reqwidth()) // 2
+        y = self.root.winfo_y() + 80
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.root.wait_window(win)
+        if result["size"] == "cancel":
+            return None
+        size = dict(self.EXPORT_PRESETS)[result["size"]]
+        return self.export_image(ask=True, size=size)
+
+    def export_image(self, ask=True, size=None):
         self.hide_tip()
         self.root.update_idletasks()
         path = self.default_export_path()
+        if size:
+            base = os.path.join(os.path.dirname(path) or os.path.expanduser("~"),
+                                f"课表_{size[0]}x{size[1]}.png")
+            path = base
         if ask:
             path = filedialog.asksaveasfilename(
                 parent=self.root, title="导出图片", defaultextension=".png",
@@ -1265,6 +1318,18 @@ class WeekWidget:
             if not path:
                 return None
         try:
+            old_geo = None
+            if size:
+                old_geo = (self.root.winfo_x(), self.root.winfo_y(),
+                           self.root.winfo_width(), self.root.winfo_height())
+                self.root.geometry(f"{size[0]}x{size[1]}+{max(0, old_geo[0])}+"
+                                   f"{max(0, old_geo[1])}")
+                self.root.update_idletasks()
+                self.root.after(120)
+                self.root.update()
+                time.sleep(0.12)
+                self.draw()
+                self.root.update()
             shot = capture_window(self.root)
             if shot is None:
                 messagebox.showerror("导出失败", "当前系统不支持窗口截图导出", parent=self.root)
@@ -1275,6 +1340,11 @@ class WeekWidget:
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("导出失败", str(exc), parent=self.root)
             return None
+        finally:
+            if size and old_geo:
+                self.root.geometry(f"{old_geo[2]}x{old_geo[3]}+{old_geo[0]}+{old_geo[1]}")
+                self.root.update_idletasks()
+                self.draw()
         st = load_state()
         st["export_path"] = path
         save_state(st)
