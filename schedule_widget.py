@@ -61,9 +61,17 @@ DEFAULT_THEME = {
 }
 
 MIN_W, MIN_H = 420, 560
-HANDLE = 22
+HANDLE = 22          # 右下角缩放手柄边长（保留给底部提示用）
+EDGE = 7             # 四条边可拖拽的宽度
+CORNER = 18          # 四角拖拽区
 DEFAULT_SIZE = (780, 1230)
 CAT_CHOICES = {"自动": None, "课程": "course", "值班": "duty", "活动": "work"}
+CURSOR = {
+    "nw": "size_nw_se", "se": "size_nw_se",
+    "ne": "size_ne_sw", "sw": "size_ne_sw",
+    "n": "sb_v_double_arrow", "s": "sb_v_double_arrow",
+    "w": "sb_h_double_arrow", "e": "sb_h_double_arrow",
+}
 
 # ---------------------------------------------------------------- 工具
 def parse_hm(s):
@@ -687,8 +695,14 @@ class WeekWidget:
                           fill=t["conflict"] if self._conf else t["muted"],
                           font=(FONT, -max(7, round(W * 0.012))))
 
-        c.create_line(W - 5, H - HANDLE + 6, W - HANDLE + 6, H - 5,
-                      fill=t["muted"], dash=(2, 2))
+        # 四角缩放手柄提示
+        k = 10
+        for cx, cy, sx, sy in ((5, 5, 1, 1), (W - 5, 5, -1, 1),
+                               (5, H - 5, 1, -1), (W - 5, H - 5, -1, -1)):
+            c.create_line(cx, cy + sy * k, cx + sx * k, cy + sy * k,
+                          fill=t["line"], width=2)
+            c.create_line(cx + sx * k, cy, cx + sx * k, cy + sy * k,
+                          fill=t["line"], width=2)
 
     def block(self, c, x1, y1, x2, y2, e, cat, conflict=False):
         self.rrect(c, x1, y1, x2, y2, max(4, (x2 - x1) * 0.06),
@@ -760,10 +774,37 @@ class WeekWidget:
         return size
 
     # ------------------------------------------------------------ 交互
-    def on_hover(self, e):
+    def zone_at(self, e):
+        """判断鼠标落在哪个边框/角落，四边四角都能拉"""
         W, H = self.size()
-        corner = e.x > W - HANDLE and e.y > H - HANDLE
-        self.canvas.configure(cursor="bottom_right_corner" if corner else "")
+        x, y = e.x, e.y
+        l, r = x <= EDGE, x >= W - EDGE
+        t, b = y <= EDGE, y >= H - EDGE
+        cl = x <= CORNER
+        cr = x >= W - CORNER
+        ct = y <= CORNER
+        cb = y >= H - CORNER
+        if ct and cl:
+            return "nw"
+        if ct and cr:
+            return "ne"
+        if cb and cl:
+            return "sw"
+        if cb and cr:
+            return "se"
+        if t:
+            return "n"
+        if b:
+            return "s"
+        if l:
+            return "w"
+        if r:
+            return "e"
+        return ""
+
+    def on_hover(self, e):
+        zone = self.zone_at(e)
+        self.canvas.configure(cursor=CURSOR.get(zone, ""))
         if self.mode:
             return
         ev = None
@@ -841,10 +882,12 @@ class WeekWidget:
             self.tip_body = None
 
     def on_press(self, e):
-        W, H = self.size()
-        if e.x > W - HANDLE and e.y > H - HANDLE:
+        zone = self.zone_at(e)
+        if zone:
             self.mode = "resize"
-            self.origin = (e.x_root, e.y_root, W, H)
+            self.origin = (e.x_root, e.y_root,
+                           self.root.winfo_x(), self.root.winfo_y(),
+                           self.root.winfo_width(), self.root.winfo_height(), zone)
         else:
             self.mode = "move"
             self.origin = (e.x_root, e.y_root,
@@ -857,9 +900,20 @@ class WeekWidget:
             x0, y0, wx, wy = self.origin
             self.root.geometry(f"+{wx + e.x_root - x0}+{wy + e.y_root - y0}")
         else:
-            x0, y0, w0, h0 = self.origin
-            self.root.geometry(f"{max(MIN_W, w0 + e.x_root - x0)}x"
-                               f"{max(MIN_H, h0 + e.y_root - y0)}")
+            x0, y0, wx, wy, w0, h0, zone = self.origin
+            dx, dy = e.x_root - x0, e.y_root - y0
+            w, h, x, y = w0, h0, wx, wy
+            if "e" in zone:
+                w = max(MIN_W, w0 + dx)
+            if "s" in zone:
+                h = max(MIN_H, h0 + dy)
+            if "w" in zone:
+                w = max(MIN_W, w0 - dx)
+                x = wx + (w0 - w)
+            if "n" in zone:
+                h = max(MIN_H, h0 - dy)
+                y = wy + (h0 - h)
+            self.root.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
 
     def on_release(self, _e):
         if not self.mode:
