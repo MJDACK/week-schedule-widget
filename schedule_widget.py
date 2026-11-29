@@ -123,6 +123,78 @@ def load_state():
 
 
 # ---------------------------------------------------------------- 导出 / 自启
+
+def ics_escape(text):
+    return (str(text).replace("\\", "\\\\").replace(";", "\\;")
+            .replace(",", "\\,").replace("\n", "\\n"))
+
+
+def _fold(line):
+    """按 75 octet 折行（UTF-8 安全）"""
+    out, cur, cur_len, limit = [], [], 0, 75
+    for ch in line:
+        n = len(ch.encode("utf-8"))
+        if cur_len + n > limit:
+            out.append("".join(cur))
+            cur, cur_len, limit = [ch], n, 74
+        else:
+            cur.append(ch)
+            cur_len += n
+    out.append("".join(cur))
+    return "\r\n ".join(out)
+
+
+def build_ics(doc):
+    """把整个文档（所有周）写成 iCalendar 文本"""
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    lines = [
+        "BEGIN:VCALENDAR", "VERSION:2.0",
+        "PRODID:-//WeekCard//week-widget//CN", "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        "X-WR-CALNAME:%s" % ics_escape(doc.get("owner") or "课表"),
+        "X-WR-TIMEZONE:Asia/Shanghai",
+        "BEGIN:VTIMEZONE", "TZID:Asia/Shanghai",
+        "X-LIC-LOCATION:Asia/Shanghai",
+        "BEGIN:STANDARD", "DTSTART:19700101T000000",
+        "TZOFFSETFROM:+0800", "TZOFFSETTO:+0800", "TZNAME:CST",
+        "END:STANDARD", "END:VTIMEZONE",
+    ]
+    alarm = {"course": 10, "duty": 15, "work": 30}
+    n = 0
+    for wk in doc.get("weeks", []):
+        try:
+            start = datetime.date.fromisoformat(wk["start"])
+        except Exception:
+            continue
+        for e in wk.get("events", []):
+            d = start + datetime.timedelta(days=int(e.get("day", 0)))
+            s = e["start"].replace(":", "") + "00"
+            t = e["end"].replace(":", "") + "00"
+            n += 1
+            desc = " ".join(x for x in [wk.get("label", ""),
+                                        f"{e['start']}-{e['end']}"] if x)
+            lines += [
+                "BEGIN:VEVENT",
+                "UID:weekcard-%s-%s-%d@local" % (d.strftime("%Y%m%d"), s[:4], n),
+                "DTSTAMP:%s" % stamp,
+                "DTSTART;TZID=Asia/Shanghai:%sT%s" % (d.strftime("%Y%m%d"), s),
+                "DTEND;TZID=Asia/Shanghai:%sT%s" % (d.strftime("%Y%m%d"), t),
+                "SUMMARY:%s" % ics_escape(e.get("title", "")),
+                "LOCATION:%s" % ics_escape(e.get("place", "")),
+                "DESCRIPTION:%s" % ics_escape(desc),
+                "CATEGORIES:%s" % ics_escape(e.get("category", "")),
+                "TRANSP:OPAQUE",
+                "BEGIN:VALARM",
+                "TRIGGER:-PT%dM" % alarm.get(e.get("category"), 15),
+                "ACTION:DISPLAY",
+                "DESCRIPTION:%s" % ics_escape(e.get("title", "")),
+                "END:VALARM",
+                "END:VEVENT",
+            ]
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(_fold(l) for l in lines) + "\r\n", n
+
+
 def write_png(path, w, h, rgb):
     """把 RGB 字节（长度 w*h*3，逐行）写成 PNG，不依赖 Pillow"""
     def chunk(tag, data):
@@ -509,6 +581,7 @@ class WeekWidget:
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="设置…", command=self.open_settings)
         self.menu.add_command(label="导出图片…", command=self.export_image)
+        self.menu.add_command(label="导出 .ics…", command=self.export_ics)
         self.menu.add_separator()
         self.menu.add_command(label="上一周", command=lambda: self.shift_week(-1))
         self.menu.add_command(label="下一周", command=lambda: self.shift_week(1))
@@ -1018,6 +1091,44 @@ class WeekWidget:
             return
         self.settings = SettingsWindow(self)
 
+
+    def default_ics_path(self):
+        st = load_state()
+        path = st.get("ics_path")
+        if not path:
+            home = os.path.expanduser("~")
+            docs = os.path.join(home, "Documents")
+            path = os.path.join(docs if os.path.isdir(docs) else home, "课表.ics")
+        return path
+
+    def export_ics(self, ask=True):
+        doc = self.data or load_json(self.data_path)
+        if not doc:
+            messagebox.showerror("导出失败", "没有可导出的数据", parent=self.root)
+            return None
+        path = self.default_ics_path()
+        if ask:
+            path = filedialog.asksaveasfilename(
+                parent=self.root, title="导出 .ics", defaultextension=".ics",
+                initialfile=os.path.basename(path),
+                initialdir=os.path.dirname(path) or os.path.expanduser("~"),
+                filetypes=[("iCalendar", "*.ics")])
+            if not path:
+                return None
+        try:
+            text, count = build_ics(doc)
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("导出失败", str(exc), parent=self.root)
+            return None
+        st = load_state()
+        st["ics_path"] = path
+        save_state(st)
+        messagebox.showinfo("已导出", f"{count} 个事件：\n{path}", parent=self.root)
+        return path
+
     # ------------------------------------------------------------ 导出图片
     def default_export_path(self):
         st = load_state()
@@ -1190,9 +1301,11 @@ class SettingsWindow(tk.Toplevel):
         ttk.Separator(extra, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Label(extra, text="导出路径").pack(side="left")
         self.v_export = tk.StringVar(value=self.app.default_export_path())
-        ttk.Entry(extra, textvariable=self.v_export, width=34).pack(side="left", padx=4)
+        ttk.Entry(extra, textvariable=self.v_export, width=26).pack(side="left", padx=4)
         ttk.Button(extra, text="浏览…", command=self.pick_export_path).pack(side="left")
-        ttk.Button(extra, text="立即导出", command=self.export_now).pack(side="left", padx=6)
+        ttk.Button(extra, text="导出图片", command=self.export_now).pack(side="left", padx=(6, 0))
+        ttk.Button(extra, text="导出 .ics",
+                   command=lambda: self.app.export_ics(True)).pack(side="left", padx=(4, 0))
 
         bottom = ttk.Frame(self, padding=(12, 2, 12, 10))
         bottom.pack(fill="x")

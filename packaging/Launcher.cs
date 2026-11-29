@@ -30,8 +30,16 @@ static class Program
             data = Path.Combine(dir, "data.json");
             if (!File.Exists(data))
             {
+                // 第一次跑：把示例复制成 data.json，之后所有修改都写这份
                 string example = Path.Combine(dir, "data.example.json");
-                data = File.Exists(example) ? example : null;
+                if (File.Exists(example))
+                {
+                    try { File.Copy(example, data); } catch { data = example; }
+                }
+                else
+                {
+                    data = null;
+                }
             }
         }
 
