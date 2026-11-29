@@ -26,7 +26,9 @@ import datetime
 import json
 import os
 import re
+import struct
 import sys
+import zlib
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -110,6 +112,137 @@ def save_state(state):
 
 def load_state():
     return load_json(CFG, {}) or {}
+
+
+# ---------------------------------------------------------------- 导出 / 自启
+def write_png(path, w, h, rgb):
+    """把 RGB 字节（长度 w*h*3，逐行）写成 PNG，不依赖 Pillow"""
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)                                  # filter: none
+        raw += rgb[y * w * 3:(y + 1) * w * 3]
+    out = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+def capture_window(root):
+    """用 GDI 把窗口画到内存位图，返回 (w, h, rgb_bytes)；非 Windows 返回 None"""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long),
+                    ("biHeight", ctypes.c_long), ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", ctypes.c_long),
+                    ("biYPelsPerMeter", ctypes.c_long),
+                    ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+    hwnd = wintypes.HWND(int(root.wm_frame(), 16))
+    rect = RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    w, h = rect.right - rect.left, rect.bottom - rect.top
+    if w <= 0 or h <= 0:
+        return None
+
+    # 客户区（去掉窗口边框和标题栏的黑边）
+    client = RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(client))
+    org = wintypes.POINT(0, 0)
+    user32.ClientToScreen(hwnd, ctypes.byref(org))
+    ox, oy = org.x - rect.left, org.y - rect.top
+    cw, ch = client.right - client.left, client.bottom - client.top
+    if cw <= 0 or ch <= 0:
+        return None
+
+    hdc = user32.GetWindowDC(hwnd)
+    mem = gdi32.CreateCompatibleDC(hdc)
+    hdr = BITMAPINFOHEADER()
+    hdr.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    hdr.biWidth, hdr.biHeight = w, -h          # 负数 = 自上而下
+    hdr.biPlanes, hdr.biBitCount = 1, 32
+    bits = ctypes.c_void_p()
+    bmp = gdi32.CreateDIBSection(mem, ctypes.byref(hdr), 0,
+                                 ctypes.byref(bits), None, 0)
+    old = gdi32.SelectObject(mem, bmp)
+    user32.PrintWindow(hwnd, mem, 2)            # PW_RENDERFULLCONTENT
+    buf = ctypes.string_at(bits, w * h * 4)
+
+    gdi32.SelectObject(mem, old)
+    gdi32.DeleteObject(bmp)
+    gdi32.DeleteDC(mem)
+    user32.ReleaseDC(hwnd, hdc)
+
+    rows = []
+    for y in range(ch):
+        src = ((y + oy) * w + ox) * 4
+        row = buf[src:src + cw * 4]
+        rgb_row = bytearray(cw * 3)
+        rgb_row[0::3] = row[2::4]        # R
+        rgb_row[1::3] = row[1::4]        # G
+        rgb_row[2::3] = row[0::4]        # B
+        rows.append(bytes(rgb_row))
+    return cw, ch, b"".join(rows)
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "WeekScheduleWidget"
+
+
+def autostart_command():
+    exe = sys.executable
+    pw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.exists(pw):
+        exe = pw
+    return f'"{exe}" "{os.path.abspath(sys.argv[0])}" "{os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_DATA)}"'
+
+
+def autostart_enabled():
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, RUN_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_autostart(on):
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_NAME)
+                except OSError:
+                    pass
+        return True
+    except OSError:
+        return False
 
 
 def normalize_doc(doc):
@@ -354,6 +487,8 @@ class WeekWidget:
 
         w = int(self.state.get("w", DEFAULT_SIZE[0]))
         h = int(self.state.get("h", DEFAULT_SIZE[1]))
+        if not (MIN_W <= w <= 4000) or not (MIN_H <= h <= 4000):
+            w, h = DEFAULT_SIZE       # 状态被写坏时回退默认尺寸
         x = int(self.state.get("x", 200))
         y = int(self.state.get("y", 60))
         self.root.geometry(f"{w}x{h}+{x}+{y}")
@@ -364,6 +499,7 @@ class WeekWidget:
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="设置…", command=self.open_settings)
+        self.menu.add_command(label="导出图片…", command=self.export_image)
         self.menu.add_separator()
         self.menu.add_command(label="上一周", command=lambda: self.shift_week(-1))
         self.menu.add_command(label="下一周", command=lambda: self.shift_week(1))
@@ -380,6 +516,7 @@ class WeekWidget:
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
         self.canvas.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
         self.canvas.bind("<Motion>", self.on_hover)
+        self.canvas.bind("<Leave>", lambda e: self.hide_tip())
         self.canvas.bind("<MouseWheel>", self.on_wheel)
         self.canvas.bind("<Button-4>", lambda e: self.shift_week(-1))
         self.canvas.bind("<Button-5>", lambda e: self.shift_week(1))
@@ -389,6 +526,8 @@ class WeekWidget:
         self.origin = None
         self.theme = DEFAULT_THEME
         self._conf = 0
+        self._hit = []
+        self.tip = None
 
         self.load()
         self.tick()
@@ -509,6 +648,7 @@ class WeekWidget:
         events = wk["events"]
         conflicts, lanes = find_conflicts(events)
         self._conf = len(conflicts)
+        self._hit = []
 
         for i, e in enumerate(events):
             cat = t["categories"].get(e.get("category", "course"),
@@ -522,6 +662,7 @@ class WeekWidget:
             if y2 - y1 < 8:
                 y2 = y1 + 8
             self.block(c, x1, y1, x2, y2, e, cat, i in conflicts)
+            self._hit.append((x1, y1, x2, y2, e))
 
         now = datetime.datetime.now()
         if h0 <= now.hour < h1:
@@ -618,8 +759,68 @@ class WeekWidget:
     # ------------------------------------------------------------ 交互
     def on_hover(self, e):
         W, H = self.size()
-        self.canvas.configure(
-            cursor="bottom_right_corner" if e.x > W - HANDLE and e.y > H - HANDLE else "")
+        corner = e.x > W - HANDLE and e.y > H - HANDLE
+        self.canvas.configure(cursor="bottom_right_corner" if corner else "")
+        if self.mode:
+            return
+        ev = None
+        for x1, y1, x2, y2, item in reversed(self._hit):
+            if x1 <= e.x <= x2 and y1 <= e.y <= y2:
+                ev = item
+                break
+        if ev is None:
+            self.hide_tip()
+        else:
+            self.show_tip(e, ev)
+
+    def show_tip(self, e, ev):
+        wk = self.week
+        day = WEEKDAYS[ev["day"]]
+        try:
+            d = (datetime.date.fromisoformat(wk["start"])
+                 + datetime.timedelta(days=ev["day"])).strftime("%m-%d")
+        except Exception:
+            d = ""
+        cats = self.theme["categories"]
+        cat = cats.get(ev.get("category", ""), {}).get("label", "")
+        lines = [ev["title"], f"{d} {day} {ev['start']} – {ev['end']}"]
+        if ev.get("place"):
+            lines.append(ev["place"])
+        meta = " · ".join(x for x in [cat, f"{wk.get('label', '')}"] if x)
+        if meta:
+            lines.append(meta)
+        text = "\n".join(lines)
+
+        if self.tip is not None:
+            try:
+                self.tip.label.configure(text=text)
+                self.tip.geometry(f"+{e.x_root + 16}+{e.y_root + 14}")
+                return
+            except Exception:
+                self.tip = None
+        tw = tk.Toplevel(self.root)
+        tw.overrideredirect(True)
+        tw.attributes("-topmost", True)
+        try:
+            tw.attributes("-alpha", 0.97)
+        except Exception:
+            pass
+        frame = tk.Frame(tw, bg=self.theme["ink"], padx=1, pady=1)
+        frame.pack()
+        tw.label = tk.Label(frame, text=text, justify="left", bg="#ffffff",
+                            fg=self.theme["ink"], font=(FONT, -11),
+                            padx=9, pady=6, anchor="w")
+        tw.label.pack()
+        tw.geometry(f"+{e.x_root + 16}+{e.y_root + 14}")
+        self.tip = tw
+
+    def hide_tip(self):
+        if self.tip is not None:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
 
     def on_press(self, e):
         W, H = self.size()
@@ -669,6 +870,45 @@ class WeekWidget:
             return
         self.settings = SettingsWindow(self)
 
+    # ------------------------------------------------------------ 导出图片
+    def default_export_path(self):
+        st = load_state()
+        path = st.get("export_path")
+        if not path:
+            pics = os.path.join(os.path.expanduser("~"), "Pictures")
+            path = os.path.join(pics if os.path.isdir(pics) else os.path.expanduser("~"),
+                                "课表.png")
+        return path
+
+    def export_image(self, ask=True):
+        self.hide_tip()
+        self.root.update_idletasks()
+        path = self.default_export_path()
+        if ask:
+            path = filedialog.asksaveasfilename(
+                parent=self.root, title="导出图片", defaultextension=".png",
+                initialfile=os.path.basename(path),
+                initialdir=os.path.dirname(path) or os.path.expanduser("~"),
+                filetypes=[("PNG 图片", "*.png")])
+            if not path:
+                return None
+        try:
+            shot = capture_window(self.root)
+            if shot is None:
+                messagebox.showerror("导出失败", "当前系统不支持窗口截图导出", parent=self.root)
+                return None
+            w, h, rgb = shot
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            write_png(path, w, h, rgb)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("导出失败", str(exc), parent=self.root)
+            return None
+        st = load_state()
+        st["export_path"] = path
+        save_state(st)
+        messagebox.showinfo("已导出", f"已保存到：\n{path}", parent=self.root)
+        return path
+
     def tick(self):
         self.draw()
         self.root.after(60000, self.tick)
@@ -688,7 +928,7 @@ class SettingsWindow(tk.Toplevel):
         self.attributes("-topmost", True)
         self.transient(app.root)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"780x640+{(sw - 780) // 2}+{max(30, (sh - 640) // 3)}")
+        self.geometry(f"780x676+{(sw - 780) // 2}+{max(24, (sh - 676) // 4)}")
 
         self.doc = normalize_doc(load_json(app.data_path)) or {
             "owner": "", "weeks": [{"label": "", "start": str(datetime.date.today()),
@@ -762,6 +1002,19 @@ class SettingsWindow(tk.Toplevel):
         self.v_cat = tk.StringVar(value="自动")
         ttk.Combobox(bar, textvariable=self.v_cat, width=6, state="readonly",
                      values=["自动", "课程", "值班", "活动"]).pack(side="left")
+
+        extra = ttk.Frame(self, padding=(12, 2, 12, 0))
+        extra.pack(fill="x")
+        self.v_auto = tk.BooleanVar(value=autostart_enabled())
+        ttk.Checkbutton(extra, text="开机自启动", variable=self.v_auto,
+                        state=("normal" if sys.platform == "win32" else "disabled")
+                        ).pack(side="left")
+        ttk.Separator(extra, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Label(extra, text="导出路径").pack(side="left")
+        self.v_export = tk.StringVar(value=self.app.default_export_path())
+        ttk.Entry(extra, textvariable=self.v_export, width=42).pack(side="left", padx=4)
+        ttk.Button(extra, text="浏览…", command=self.pick_export_path).pack(side="left")
+        ttk.Button(extra, text="立即导出", command=self.export_now).pack(side="left", padx=6)
 
         bottom = ttk.Frame(self, padding=(12, 2, 12, 10))
         bottom.pack(fill="x")
@@ -881,6 +1134,26 @@ class SettingsWindow(tk.Toplevel):
                             + "\n点「保存」写入文件。", parent=self)
 
     # ---------------------------------------------------------- 保存
+    def pick_export_path(self):
+        cur = self.v_export.get().strip() or self.app.default_export_path()
+        p = filedialog.asksaveasfilename(
+            parent=self, title="选择导出位置", defaultextension=".png",
+            initialfile=os.path.basename(cur),
+            initialdir=os.path.dirname(cur) or os.path.expanduser("~"),
+            filetypes=[("PNG 图片", "*.png")])
+        if p:
+            self.v_export.set(p)
+
+    def export_now(self):
+        path = self.v_export.get().strip()
+        if not path:
+            messagebox.showinfo("提示", "先设一个导出路径", parent=self)
+            return
+        st = load_state()
+        st["export_path"] = path
+        save_state(st)
+        self.app.export_image(ask=False)
+
     def save(self):
         try:
             datetime.date.fromisoformat(self.v_start.get().strip())
@@ -888,6 +1161,18 @@ class SettingsWindow(tk.Toplevel):
             messagebox.showerror("日期格式错误", "周一日期应形如 2026-11-30", parent=self)
             return
         self.store_fields()
+
+        # 开机自启
+        if sys.platform == "win32" and bool(self.v_auto.get()) != autostart_enabled():
+            if not set_autostart(bool(self.v_auto.get())):
+                messagebox.showwarning("开机自启", "写注册表失败，可能需要权限", parent=self)
+        # 导出路径
+        p = self.v_export.get().strip()
+        if p:
+            st = load_state()
+            st["export_path"] = p
+            save_state(st)
+
         for w in self.doc["weeks"]:
             try:
                 datetime.date.fromisoformat(w["start"])
