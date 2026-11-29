@@ -1682,6 +1682,51 @@ class EventEditor(tk.Toplevel):
         self.destroy()
 
 
+def _startup_probe():
+    """自检：设了 WC_PROBE=1 才跑，把各目录可写性写进日志"""
+    if os.environ.get("WC_PROBE") != "1":
+        return
+    try:
+        home = os.path.expanduser("~")
+        targets = {
+            "Documents": os.path.join(home, "Documents"),
+            "Desktop": os.path.join(home, "Desktop"),
+            "Pictures": os.path.join(home, "Pictures"),
+            "TEMP": os.environ.get("TEMP", ""),
+            "APPDATA": os.environ.get("APPDATA", ""),
+        }
+        lines = [f"==== {datetime.datetime.now():%Y-%m-%d %H:%M:%S} pid={os.getpid()} "
+                 f"exe={sys.executable} py={sys.version.split()[0]}",
+                 f"cwd={os.getcwd()}",
+                 f"env TEMP={os.environ.get('TEMP')!r} APPDATA={os.environ.get('APPDATA')!r} "
+                 f"USERPROFILE={os.environ.get('USERPROFILE')!r} HOMEDRIVE={os.environ.get('HOMEDRIVE')!r}"]
+        for name, d in targets.items():
+            if not d or not os.path.isdir(d):
+                lines.append(f"{name}: (no dir)")
+                continue
+            probe = os.path.join(d, ".weekcard_probe")
+            try:
+                with open(probe, "w", encoding="utf-8") as f:
+                    f.write("x")
+                os.remove(probe)
+                lines.append(f"{name}: OK")
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"{name}: FAIL {exc.__class__.__name__}: {exc}")
+        text = "\n".join(lines) + "\n"
+        here = os.path.dirname(os.path.abspath(__file__))
+        for dest in (os.path.join(os.environ.get("TEMP", "."), "weekcard_startup.log"),
+                     os.path.join(here, "weekcard_startup.log"),
+                     os.path.join(os.path.dirname(CFG), "startup.log")):
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "a", encoding="utf-8") as f:
+                    f.write(text)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def setup_dpi():
     """每显示器 DPI 感知：1 个 tk 单位 = 1 个物理像素，避免被系统再放大"""
     if sys.platform != "win32":
@@ -1720,6 +1765,7 @@ def main():
         path = EXAMPLE_DATA
     if not single_instance(path):
         return
+    _startup_probe()
     WeekWidget(path).run()
 
 

@@ -1,7 +1,9 @@
-# 个人数据：绝不进仓库
+﻿# 个人数据 / 运行产物
 data.json
 my-*.json
 *.local.json
+课表_*.ics
+weekcard_startup.log
 
 # 构建产物
 dist/
