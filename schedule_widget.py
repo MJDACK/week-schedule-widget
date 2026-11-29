@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 Week Schedule Widget —— 贴在桌面上的周课表/日程挂件。
@@ -579,7 +579,28 @@ class WeekWidget:
                                 bg=DEFAULT_THEME["bg"], bd=0)
         self.canvas.pack(fill="both", expand=True)
 
-        self.menu = tk.Menu(self.root, tearoff=0)
+        # 菜单和对话框跟着屏幕 DPI 走，否则在高缩放屏上会很小
+        try:
+            scale = self.root.winfo_fpixels("1i") / 96.0
+        except Exception:
+            scale = 1.0
+        user_scale = float(self.state.get("ui_scale", 1.0) or 1.0)
+        self.ui_scale = max(1.0, scale) * max(0.8, min(3.0, user_scale))
+        self.ui_user_scale = user_scale
+        px = int(round(13 * self.ui_scale))
+        self.ui_font = (FONT, -px)
+        # 统一把 Tk 的命名字体改成像素大小，菜单 / 下拉框 / 列表都跟着变
+        try:
+            from tkinter import font as tkfont
+            for name in ("TkDefaultFont", "TkMenuFont", "TkTextFont",
+                         "TkHeadingFont", "TkCaptionFont", "TkTooltipFont"):
+                try:
+                    tkfont.nametofont(name).configure(size=-px)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        self.menu = tk.Menu(self.root, tearoff=0, font=self.ui_font)
         self.menu.add_command(label="设置…", command=self.open_settings)
         self.menu.add_command(label="导出图片…", command=self.export_image)
         self.menu.add_command(label="导出图片（选比例）…", command=self.export_image_with_ratio)
@@ -593,6 +614,9 @@ class WeekWidget:
         self.menu.add_command(label="重新加载数据", command=self.draw)
         self.menu.add_command(label="置顶 / 取消置顶", command=self.toggle_top)
         self.menu.add_command(label="重置大小", command=self.reset_size)
+        self.menu.add_separator()
+        self.menu.add_command(label="界面放大 +10%", command=lambda: self.bump_ui(0.1))
+        self.menu.add_command(label="界面缩小 -10%", command=lambda: self.bump_ui(-0.1))
         self.menu.add_separator()
         self.menu.add_command(label="关闭", command=self.root.destroy)
 
@@ -1081,6 +1105,31 @@ class WeekWidget:
     def toggle_top(self):
         self.root.attributes("-topmost", not self.root.attributes("-topmost"))
 
+    def bump_ui(self, delta):
+        """菜单 / 设置窗口的字号放大或缩小一档，记在状态里"""
+        cur = float(self.state.get("ui_scale", 1.0) or 1.0)
+        cur = max(0.8, min(2.5, cur + delta))
+        self.state["ui_scale"] = cur
+        save_state(self.state)
+        self.ui_scale = max(1.0, self.ui_scale / max(0.8, self.ui_user_scale) * cur)
+        self.ui_user_scale = cur
+        px = int(round(13 * self.ui_scale))
+        self.ui_font = (FONT, -px)
+        try:
+            from tkinter import font as tkfont
+            for name in ("TkDefaultFont", "TkMenuFont", "TkTextFont",
+                         "TkHeadingFont", "TkCaptionFont", "TkTooltipFont"):
+                try:
+                    tkfont.nametofont(name).configure(size=-px)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        self.menu.configure(font=self.ui_font)
+        if self.settings is not None and self.settings.winfo_exists():
+            self.settings.destroy()
+        messagebox.showinfo("界面字号", f"现在是 {int(cur * 100)}%", parent=self.root)
+
     def reset_size(self):
         self.root.geometry(f"{DEFAULT_SIZE[0]}x{DEFAULT_SIZE[1]}")
         self.state.update(w=DEFAULT_SIZE[0], h=DEFAULT_SIZE[1])
@@ -1397,7 +1446,10 @@ class SettingsWindow(tk.Toplevel):
         self.attributes("-topmost", True)
         self.transient(app.root)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"830x676+{max(0, (sw - 830) // 2)}+{max(24, (sh - 676) // 4)}")
+        k = min(getattr(self.app, "ui_scale", 1.0), 1.5)
+        win_w, win_h = int(830 * k), int(676 * k)
+        self.geometry(f"{win_w}x{win_h}+{max(0, (sw - win_w) // 2)}+"
+                      f"{max(24, (sh - win_h) // 4)}")
 
         self.doc = normalize_doc(load_json(app.data_path)) or {
             "owner": "", "weeks": [{"label": "", "start": str(datetime.date.today()),
@@ -1421,7 +1473,15 @@ class SettingsWindow(tk.Toplevel):
             style.theme_use("clam")
         except Exception:
             pass
-        style.configure("Treeview", rowheight=24, font=(FONT, 10))
+        fpx = getattr(self.app, "ui_font", (FONT, -13))[1]
+        style.configure("Treeview", rowheight=max(24, int(-fpx * 1.9)),
+                        font=(FONT, fpx))
+        style.configure("TButton", font=(FONT, fpx))
+        style.configure("TLabel", font=(FONT, fpx))
+        style.configure("TEntry", font=(FONT, fpx))
+        style.configure("TCombobox", font=(FONT, fpx))
+        style.configure("TCheckbutton", font=(FONT, fpx))
+        style.configure("TRadiobutton", font=(FONT, fpx))
         style.configure("Treeview.Heading", font=(FONT, 10, "bold"))
 
         top = ttk.Frame(self, padding=(12, 10, 12, 2))
