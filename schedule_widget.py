@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Week Schedule Widget —— 一个贴在桌面上的周课表/日程挂件。
+Week Schedule Widget —— 贴在桌面上的周课表/日程挂件。
 
 特性
 ----
 * 无边框圆角卡片，可拖动、可拖右下角改大小（内容随之自动缩放）
-* 文字按格子大小自动适配字号，不会溢出
-* 数据与代码分离：改 data.json 即可，右键「重新加载」立即生效
+* 文字按格子大小自动适配字号，优先单行，放不下才折行
+* 右键「设置」可视化增删改事件、读取 .ics 导入日程
+* 数据与代码分离：data.json，右键「重新加载」即时生效
 * 分类配色可自定义，支持任意类别
-* 当前时间红线、今天高亮、位置与尺寸记忆、开机自启（自行添加）
+* 当前时间红线、今天高亮、位置与尺寸记忆
 
 依赖：Python 3.8+ 自带的 tkinter，无需 pip 安装。
 
@@ -18,16 +19,19 @@ Week Schedule Widget —— 一个贴在桌面上的周课表/日程挂件。
     python schedule_widget.py                # 使用同目录 data.json
     python schedule_widget.py my.json        # 指定数据文件
 
-右键菜单：重新加载 / 置顶 / 重置大小 / 关闭。
+右键菜单：设置 / 重新加载 / 置顶 / 重置大小 / 关闭。
 左键拖动移动，拖右下角缩放。
 """
 
+import copy
 import datetime
 import json
 import os
+import re
 import sys
 
 import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_DATA = os.path.join(HERE, "data.json")
@@ -37,8 +41,8 @@ CFG = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"),
 
 FONT = "Microsoft YaHei UI"
 WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+TZ_OFFSET = datetime.timezone(datetime.timedelta(hours=8))
 
-# 默认主题（可在 data.json 的 theme 里覆盖）
 DEFAULT_THEME = {
     "card": "#ffffff",
     "bg": "#f2f5fa",
@@ -56,18 +60,29 @@ DEFAULT_THEME = {
 }
 
 MIN_W, MIN_H = 420, 560
-HANDLE = 22          # 右下角缩放手柄边长
+HANDLE = 22
 DEFAULT_SIZE = (780, 1230)
+CAT_CHOICES = {"自动": None, "课程": "course", "值班": "duty", "活动": "work"}
 
 
-# ---------------------------------------------------------------- 工具函数
+# ---------------------------------------------------------------- 工具
 def parse_hm(s):
-    h, m = s.split(":")
+    h, m = s.strip().split(":")
     return int(h) * 60 + int(m)
 
 
+def norm_hm(s):
+    """把 '8:5' 之类规范成 '08:05'，非法返回 None"""
+    m = re.match(r"^(\d{1,2})\s*[:：]\s*(\d{1,2})$", s.strip())
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        return None
+    return f"{h:02d}:{mi:02d}"
+
+
 def est_width(text, size):
-    """粗略估算文本宽度（中文按一个字号、西文按 0.55 个字号）"""
     w = 0.0
     for ch in text:
         w += size * (1.0 if ord(ch) > 0x2E80 else 0.55)
@@ -76,11 +91,15 @@ def est_width(text, size):
 
 def load_json(path, fallback=None):
     try:
-        # utf-8-sig：兼容记事本/部分编辑器写入的 BOM
-        with open(path, encoding="utf-8-sig") as f:
+        with open(path, encoding="utf-8-sig") as f:  # 兼容 BOM
             return json.load(f)
     except Exception:
         return fallback
+
+
+def save_json(path, obj):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
 
 
 def save_state(state):
@@ -96,10 +115,176 @@ def load_state():
     return load_json(CFG, {}) or {}
 
 
+# ---------------------------------------------------------------- iCalendar
+def read_text(path):
+    raw = open(path, "rb").read()
+    for enc in ("utf-8-sig", "utf-16", "gb18030", "gbk"):
+        try:
+            return raw.decode(enc)
+        except Exception:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def parse_dt(props, key):
+    """返回 (datetime, is_all_day) 或 (None, False)"""
+    if key not in props:
+        return None, False
+    params, value = props[key]
+    value = value.strip()
+    if params.get("VALUE", "").upper() == "DATE" or len(value) == 8:
+        try:
+            d = datetime.datetime.strptime(value[:8], "%Y%m%d")
+            return d, True
+        except ValueError:
+            return None, False
+    try:
+        if value.endswith("Z"):
+            dt = datetime.datetime.strptime(value, "%Y%m%dT%H%M%SZ")
+            return dt.replace(tzinfo=datetime.timezone.utc).astimezone(TZ_OFFSET), False
+        return datetime.datetime.strptime(value[:15], "%Y%m%dT%H%M%S"), False
+    except ValueError:
+        return None, False
+
+
+def parse_rrule(value):
+    out = {}
+    for part in value.split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.upper()] = v
+    return out
+
+
+def guest_category(title):
+    t = title or ""
+    if any(k in t for k in ("值班", "执勤", "站岗", "轮值", "坐班")):
+        return "duty"
+    if any(k in t for k in ("会", "活动", "演出", "比赛", "志愿", "讲座",
+                            "培训", "晚会", "节目", "排练")):
+        return "work"
+    return "course"
+
+
+def parse_ics(path, week_start, default_category=None):
+    """解析 .ics，返回落在 week_start..+6 天内的实例列表
+
+    支持：VEVENT / DTSTART / DTEND / SUMMARY / LOCATION /
+          FREQ=WEEKLY（含 INTERVAL / COUNT / UNTIL / BYDAY）/ 全天事件跳过
+    """
+    text = read_text(path).replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"\n[ \t]", "", text)          # 折行还原
+    week_end = week_start + datetime.timedelta(days=6)
+    events, cur, skipped_allday = [], None, 0
+
+    for ln in text.split("\n"):
+        s = ln.strip()
+        if s.upper() == "BEGIN:VEVENT":
+            cur = {}
+            continue
+        if s.upper() == "END:VEVENT":
+            if cur is not None:
+                events.append(cur)
+            cur = None
+            continue
+        if cur is None or ":" not in ln:
+            continue
+        key, value = ln.split(":", 1)
+        parts = key.split(";")
+        name = parts[0].upper()
+        params = {}
+        for p in parts[1:]:
+            if "=" in p:
+                k, v = p.split("=", 1)
+                params[k.upper()] = v
+        cur[name] = (params, value)
+
+    out = []
+    for ev in events:
+        if str(ev.get("STATUS", (None, ""))[1]).upper() == "CANCELLED":
+            continue
+        start, all_day = parse_dt(ev, "DTSTART")
+        if not start:
+            continue
+        end, _ = parse_dt(ev, "DTEND")
+        if all_day:
+            skipped_allday += 1
+            continue
+        if not end or end <= start:
+            end = start + datetime.timedelta(hours=1)
+
+        title = str(ev.get("SUMMARY", ("", "未命名"))[1]).strip() or "未命名"
+        place = str(ev.get("LOCATION", ("", ""))[1]).strip()
+        cat = default_category or guest_category(title)
+
+        occurrences = [start]
+        rrule = ev.get("RRULE")
+        if rrule:
+            rule = parse_rrule(str(rrule[1]))
+            freq = rule.get("FREQ", "").upper()
+            if freq == "WEEKLY":
+                interval = max(1, int(rule.get("INTERVAL", "1") or 1))
+                count = int(rule["COUNT"]) if rule.get("COUNT", "").isdigit() else None
+                until = None
+                if rule.get("UNTIL"):
+                    u = rule["UNTIL"].strip()
+                    try:
+                        if u.endswith("Z"):
+                            until = datetime.datetime.strptime(u, "%Y%m%dT%H%M%SZ").replace(
+                                tzinfo=datetime.timezone.utc).astimezone(TZ_OFFSET)
+                        else:
+                            until = datetime.datetime.strptime(u[:15], "%Y%m%dT%H%M%S")
+                    except ValueError:
+                        until = None
+                byday = [d for d in rule.get("BYDAY", "").split(",") if d]
+                occurrences = []
+                span_days = (week_end - week_start).days + 1
+                total = int(span_days / (7 * interval)) + 2
+                total = min(total, count or 999)
+                for k in range(total):
+                    base = start + datetime.timedelta(weeks=k * interval)
+                    if count and k >= count:
+                        break
+                    if until and base > until:
+                        break
+                    if byday:
+                        for token in byday:
+                            code = token[-2:]
+                            delta = {"MO": 0, "TU": 1, "WE": 2, "TH": 3,
+                                     "FR": 4, "SA": 5, "SU": 6}.get(code)
+                            if delta is None:
+                                continue
+                            occ = base + datetime.timedelta(
+                                days=(delta - base.weekday() + 7) % 7)
+                            occurrences.append(occ)
+                    else:
+                        occurrences.append(base)
+
+        for occ in occurrences:
+            d = occ.date()
+            if not (week_start <= d <= week_end):
+                continue
+            e = occ + (end - start)
+            out.append({
+                "day": (d - week_start).days,
+                "title": title,
+                "start": occ.strftime("%H:%M"),
+                "end": e.strftime("%H:%M") if e.date() == d else "23:59",
+                "place": place,
+                "category": cat,
+            })
+
+    out.sort(key=lambda x: (x["day"], parse_hm(x["start"])))
+    return out, skipped_allday
+
+
+# ---------------------------------------------------------------- 挂件
 class WeekWidget:
     def __init__(self, data_path):
         self.data_path = data_path
         self.state = load_state()
+        self.data = None
+        self.settings = None
 
         self.root = tk.Tk()
         self.root.title("Week Schedule Widget")
@@ -117,6 +302,7 @@ class WeekWidget:
         self.canvas.pack(fill="both", expand=True)
 
         self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="设置…", command=self.open_settings)
         self.menu.add_command(label="重新加载数据", command=self.draw)
         self.menu.add_command(label="置顶 / 取消置顶", command=self.toggle_top)
         self.menu.add_command(label="重置大小", command=self.reset_size)
@@ -128,11 +314,10 @@ class WeekWidget:
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
         self.canvas.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
         self.canvas.bind("<Motion>", self.on_hover)
-        self.canvas.bind("<Configure>", self.on_configure)
+        self.canvas.bind("<Configure>", lambda e: self.draw())
 
-        self.mode = None      # "move" | "resize"
+        self.mode = None
         self.origin = None
-        self.data = None
         self.theme = DEFAULT_THEME
 
         self.draw()
@@ -148,7 +333,11 @@ class WeekWidget:
         cats = dict(DEFAULT_THEME["categories"])
         cats.update(self.theme.get("categories", {}) or {})
         self.theme["categories"] = cats
+        data.setdefault("events", [])
         return data
+
+    def reload(self):
+        self.draw()
 
     # ------------------------------------------------------------ 绘制
     def size(self):
@@ -158,6 +347,7 @@ class WeekWidget:
         c = self.canvas
         c.delete("all")
         data = self.load_data()
+        self.data = data
         W, H = self.size()
         if W <= 1 or H <= 1:
             return
@@ -174,7 +364,6 @@ class WeekWidget:
         h0 = int(data.get("day_start", 8))
         h1 = int(data.get("day_end", 22))
 
-        # 自适应几何
         pad = max(8, round(W * 0.018))
         gutter = max(30, round(W * 0.060))
         col_w = (W - 2 * pad - gutter) / 7
@@ -187,13 +376,11 @@ class WeekWidget:
         self.rrect(c, pad - 6, pad - 6, W - pad + 6, H - pad + 6, 14,
                    fill=t["card"], outline=t["border"])
 
-        # 标题
         span = (start + datetime.timedelta(days=6)).strftime("%m.%d")
-        c.create_text(pad + 2, pad + 2, anchor="nw",
-                      text=f"{data.get('label', '')} · {start.strftime('%m.%d')} – {span}",
-                      fill=t["ink"], font=(FONT, -self.fit_size(
-                          f"{data.get('label','')} · 00.00 – 00.00", W * 0.6, title_h,
-                          max_size=max(11, round(W * 0.023))), "bold"))
+        head_txt = f"{data.get('label', '')} · {start.strftime('%m.%d')} – {span}"
+        c.create_text(pad + 2, pad + 2, anchor="nw", text=head_txt, fill=t["ink"],
+                      font=(FONT, -self.fit_size(head_txt, W * 0.66, title_h,
+                                                 max(11, round(W * 0.023))), "bold"))
         if data.get("owner"):
             c.create_text(W - pad - 2, pad + 5, anchor="ne", text=data["owner"],
                           fill=t["muted"], font=(FONT, -max(8, round(W * 0.015))))
@@ -211,15 +398,13 @@ class WeekWidget:
             c.create_text(cx, pad + title_h + head_h * 0.30, text=WEEKDAYS[i],
                           fill=t["today"] if i == today_idx else t["ink"],
                           font=(FONT, -day_size, "bold"))
-            c.create_text(cx, pad + title_h + head_h * 0.72,
-                          text=d.strftime("%m-%d"), fill=t["muted"],
-                          font=(FONT, -date_size))
+            c.create_text(cx, pad + title_h + head_h * 0.72, text=d.strftime("%m-%d"),
+                          fill=t["muted"], font=(FONT, -date_size))
             if i == today_idx:
                 c.create_line(cx - col_w * 0.18, pad + title_h + head_h * 0.92,
                               cx + col_w * 0.18, pad + title_h + head_h * 0.92,
                               fill=t["today"], width=2)
 
-        # 网格
         hour_size = max(6, min(round(gutter * 0.28), 14))
         for hh in range(h0, h1 + 1):
             y = grid_top + (hh - h0) * 60 * px
@@ -230,9 +415,7 @@ class WeekWidget:
             x = pad + gutter + i * col_w
             c.create_line(x, grid_top, x, grid_top + grid_h, fill=t["line"])
 
-        # 事件块
-        events = sorted(data["events"], key=lambda e: (e["day"], parse_hm(e["start"])))
-        for e in events:
+        for e in sorted(data["events"], key=lambda e: (e["day"], parse_hm(e["start"]))):
             cat = t["categories"].get(e.get("category", "course"),
                                       t["categories"]["course"])
             x1 = pad + gutter + e["day"] * col_w + 3
@@ -243,7 +426,6 @@ class WeekWidget:
                 y2 = y1 + 8
             self.block(c, x1, y1, x2, y2, e, cat)
 
-        # 当前时间
         now = datetime.datetime.now()
         if h0 <= now.hour < h1:
             ny = grid_top + ((now.hour - h0) * 60 + now.minute) * px
@@ -253,7 +435,6 @@ class WeekWidget:
                 c.create_oval(cx - 3, ny - 3, cx + 3, ny + 3,
                               fill=t["now"], outline="")
 
-        # 缩放手柄
         c.create_line(W - 5, H - HANDLE + 6, W - HANDLE + 6, H - 5,
                       fill=t["muted"], dash=(2, 2))
 
@@ -269,16 +450,16 @@ class WeekWidget:
 
         name_size = max(8, round((x2 - x1) * 0.155))
         name_size = min(name_size, max(8, round(avail_h * 0.45)))
-        # 优先单行：缩到基线的 70% 仍放不下才允许折行
         s = name_size
         while s > max(8, name_size * 0.7) and est_width(e["title"], s) > avail_w:
             s -= 1
         name_size = s
+
         item = None
-        for s in range(name_size, 7, -1):
+        for sz in range(name_size, 7, -1):
             item = c.create_text(inner_x, y1 + 4, anchor="nw", text=e["title"],
                                  fill=cat["ink"], width=avail_w, justify="left",
-                                 font=(FONT, -s, "bold"))
+                                 font=(FONT, -sz, "bold"))
             bb = c.bbox(item)
             if bb[3] - bb[1] <= avail_h * 0.60:
                 break
@@ -289,10 +470,10 @@ class WeekWidget:
                                     e.get("place", "")] if x)
         room = avail_h - (bb[3] - y1) - 4
         if room > 8:
-            for s in range(max(7, round(name_size * 0.82)), 5, -1):
+            for sz in range(max(7, round(name_size * 0.82)), 5, -1):
                 mi = c.create_text(inner_x, bb[3] + 2, anchor="nw", text=meta,
                                    fill=cat["ink"], width=avail_w, justify="left",
-                                   font=(FONT, -s))
+                                   font=(FONT, -sz))
                 mb = c.bbox(mi)
                 if mb[3] - bb[3] <= room:
                     break
@@ -306,24 +487,18 @@ class WeekWidget:
         return c.create_polygon(pts, smooth=True, **kw)
 
     def fit_size(self, text, max_w, max_h, max_size, min_size=8):
-        """给出一个能塞进 max_w × max_h 的字号（估算，用于标题）"""
         size = max_size
         while size > min_size:
-            if len(text) * size * 0.62 <= max_w and size * 1.4 <= max_h:
+            if est_width(text, size) <= max_w and size * 1.4 <= max_h:
                 break
             size -= 1
         return size
 
     # ------------------------------------------------------------ 交互
-    def on_configure(self, _e):
-        self.draw()
-
     def on_hover(self, e):
         W, H = self.size()
-        if e.x > W - HANDLE and e.y > H - HANDLE:
-            self.canvas.configure(cursor="bottom_right_corner")
-        else:
-            self.canvas.configure(cursor="")
+        self.canvas.configure(
+            cursor="bottom_right_corner" if e.x > W - HANDLE and e.y > H - HANDLE else "")
 
     def on_press(self, e):
         W, H = self.size()
@@ -343,9 +518,8 @@ class WeekWidget:
             self.root.geometry(f"+{wx + e.x_root - x0}+{wy + e.y_root - y0}")
         else:
             x0, y0, w0, h0 = self.origin
-            w = max(MIN_W, w0 + e.x_root - x0)
-            h = max(MIN_H, h0 + e.y_root - y0)
-            self.root.geometry(f"{w}x{h}")
+            self.root.geometry(f"{max(MIN_W, w0 + e.x_root - x0)}x"
+                               f"{max(MIN_H, h0 + e.y_root - y0)}")
 
     def on_release(self, _e):
         if self.mode:
@@ -364,12 +538,298 @@ class WeekWidget:
         save_state(self.state)
         self.root.after(120, self.draw)
 
+    def open_settings(self):
+        if self.settings is not None and self.settings.winfo_exists():
+            self.settings.lift()
+            self.settings.focus_force()
+            return
+        self.settings = SettingsWindow(self)
+
     def tick(self):
         self.draw()
         self.root.after(60000, self.tick)
 
     def run(self):
         self.root.mainloop()
+
+
+# ---------------------------------------------------------------- 设置窗口
+class SettingsWindow(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("设置 · Week Schedule Widget")
+        self.configure(bg="#f7f9fc")
+        self.geometry("760x620")
+        self.minsize(640, 480)
+        self.attributes("-topmost", True)
+        self.transient(app.root)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"760x620+{(sw - 760) // 2}+{max(40, (sh - 620) // 3)}")
+
+        data = app.data or load_json(app.data_path) or {}
+        self.data = copy.deepcopy(data)
+        self.data.setdefault("events", [])
+        self.data.setdefault("label", "")
+        self.data.setdefault("start", datetime.date.today().isoformat())
+        self.data.setdefault("owner", "")
+
+        self.build()
+        self.refresh()
+
+        self.bind("<Escape>", lambda e: self.close())
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+    # ---------------------------------------------------------- UI
+    def build(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("TButton", padding=4)
+        style.configure("Treeview", rowheight=24, font=(FONT, 10))
+        style.configure("Treeview.Heading", font=(FONT, 10, "bold"))
+
+        top = ttk.Frame(self, padding=(12, 10, 12, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="标题").grid(row=0, column=0, sticky="w")
+        self.v_label = tk.StringVar(value=self.data.get("label", ""))
+        ttk.Entry(top, textvariable=self.v_label, width=14).grid(row=0, column=1, padx=(4, 14))
+        ttk.Label(top, text="周一日期").grid(row=0, column=2, sticky="w")
+        self.v_start = tk.StringVar(value=str(self.data.get("start", "")))
+        ttk.Entry(top, textvariable=self.v_start, width=12).grid(row=0, column=3, padx=(4, 14))
+        ttk.Label(top, text="署名").grid(row=0, column=4, sticky="w")
+        self.v_owner = tk.StringVar(value=self.data.get("owner", ""))
+        ttk.Entry(top, textvariable=self.v_owner, width=12).grid(row=0, column=5, padx=4)
+
+        mid = ttk.Frame(self, padding=(12, 4, 12, 4))
+        mid.pack(fill="both", expand=True)
+        cols = ("day", "start", "end", "title", "place", "cat")
+        self.tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="browse")
+        heads = {"day": ("星期", 60), "start": ("开始", 70), "end": ("结束", 70),
+                 "title": ("标题", 220), "place": ("地点", 150), "cat": ("分类", 70)}
+        for k, (txt, w) in heads.items():
+            self.tree.heading(k, text=txt)
+            self.tree.column(k, width=w, anchor="w")
+        sb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", lambda e: self.edit_selected())
+
+        bar = ttk.Frame(self, padding=(12, 6, 12, 6))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="添加事件", command=self.add_event).pack(side="left")
+        ttk.Button(bar, text="编辑", command=self.edit_selected).pack(side="left", padx=6)
+        ttk.Button(bar, text="删除", command=self.delete_selected).pack(side="left")
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Button(bar, text="导入 .ics", command=self.import_ics).pack(side="left")
+        self.v_merge = tk.StringVar(value="append")
+        ttk.Radiobutton(bar, text="追加", value="append", variable=self.v_merge).pack(side="left", padx=(8, 0))
+        ttk.Radiobutton(bar, text="替换", value="replace", variable=self.v_merge).pack(side="left")
+        ttk.Label(bar, text="归为").pack(side="left", padx=(12, 2))
+        self.v_cat = tk.StringVar(value="自动")
+        ttk.Combobox(bar, textvariable=self.v_cat, width=6, state="readonly",
+                     values=["自动", "课程", "值班", "活动"]).pack(side="left")
+
+        bottom = ttk.Frame(self, padding=(12, 0, 12, 12))
+        bottom.pack(fill="x")
+        ttk.Button(bottom, text="取消", command=self.close).pack(side="right")
+        ttk.Button(bottom, text="保存", command=self.save).pack(side="right", padx=6)
+        ttk.Label(bottom, text="双击一行也可以编辑；保存后挂件立即刷新",
+                  foreground="#8b97a8").pack(side="left")
+
+    # ---------------------------------------------------------- 列表
+    def refresh(self):
+        self.tree.delete(*self.tree.get_children())
+        cats = dict(DEFAULT_THEME["categories"])
+        cats.update(self.data.get("theme", {}).get("categories", {}) or {})
+        for i, e in enumerate(self.sorted_events()):
+            label = cats.get(e.get("category", ""), {}).get("label", e.get("category", ""))
+            self.tree.insert("", "end", iid=str(i), values=(
+                WEEKDAYS[e["day"]], e["start"], e["end"],
+                e["title"], e.get("place", ""), label))
+
+    def sorted_events(self):
+        self.data["events"].sort(key=lambda x: (x["day"], parse_hm(x["start"])))
+        return self.data["events"]
+
+    def selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        return int(sel[0])
+
+    # ---------------------------------------------------------- 增删改
+    def add_event(self):
+        EventEditor(self, None, self.on_edit_done)
+
+    def edit_selected(self):
+        i = self.selected()
+        if i is None:
+            messagebox.showinfo("提示", "先选中一行", parent=self)
+            return
+        EventEditor(self, self.data["events"][i], self.on_edit_done)
+
+    def on_edit_done(self, result, index):
+        if result is None:
+            return
+        if index is None:
+            self.data["events"].append(result)
+        else:
+            self.data["events"][index] = result
+        self.refresh()
+
+    def delete_selected(self):
+        i = self.selected()
+        if i is None:
+            messagebox.showinfo("提示", "先选中一行", parent=self)
+            return
+        e = self.data["events"][i]
+        if messagebox.askyesno("删除", f"删除「{e['title']}」？", parent=self):
+            del self.data["events"][i]
+            self.refresh()
+
+    # ---------------------------------------------------------- 导入
+    def import_ics(self):
+        path = filedialog.askopenfilename(
+            parent=self, title="选择 .ics 文件",
+            filetypes=[("iCalendar", "*.ics"), ("所有文件", "*.*")])
+        if not path:
+            return
+        try:
+            start = datetime.date.fromisoformat(
+                self.v_start.get().strip() or self.data["start"])
+        except ValueError:
+            messagebox.showerror("日期格式错误", "周一日期应形如 2026-11-30", parent=self)
+            return
+        try:
+            events, skipped = parse_ics(path, start, CAT_CHOICES.get(self.v_cat.get()))
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("解析失败", str(exc), parent=self)
+            return
+        if not events:
+            messagebox.showinfo("没有导入", "这一周里没有找到可导入的事件"
+                                + (f"（跳过 {skipped} 个全天事件）" if skipped else ""),
+                                parent=self)
+            return
+
+        if self.v_merge.get() == "replace":
+            self.data["events"] = events
+        else:
+            seen = {(e["day"], e["start"], e["title"]) for e in self.data["events"]}
+            added = [e for e in events
+                     if (e["day"], e["start"], e["title"]) not in seen]
+            self.data["events"].extend(added)
+            events = added
+        self.refresh()
+        messagebox.showinfo("导入完成",
+                            f"导入 {len(events)} 个事件"
+                            + (f"，跳过 {skipped} 个全天事件" if skipped else "")
+                            + "\n点「保存」写入文件。", parent=self)
+
+    # ---------------------------------------------------------- 保存
+    def save(self):
+        try:
+            start = datetime.date.fromisoformat(self.v_start.get().strip())
+        except ValueError:
+            messagebox.showerror("日期格式错误", "周一日期应形如 2026-11-30", parent=self)
+            return
+        self.data["label"] = self.v_label.get().strip()
+        self.data["start"] = start.isoformat()
+        self.data["owner"] = self.v_owner.get().strip()
+        try:
+            save_json(self.app.data_path, self.data)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("保存失败", f"写入 {self.app.data_path} 出错：\n{exc}",
+                                 parent=self)
+            return
+        self.app.draw()
+        self.close()
+
+    def close(self):
+        self.destroy()
+
+
+class EventEditor(tk.Toplevel):
+    def __init__(self, parent, event, callback):
+        super().__init__(parent)
+        self.callback = callback
+        self.index = None
+        if event is not None:
+            self.index = parent.data["events"].index(event) if event in parent.data["events"] else None
+        self.original = event
+        self.title("编辑事件" if event else "添加事件")
+        self.configure(bg="#f7f9fc")
+        self.resizable(False, False)
+        self.attributes("-topmost", True)
+        self.transient(parent)
+        self.grab_set()
+
+        e = event or {"day": 0, "title": "", "start": "08:00",
+                      "end": "09:00", "place": "", "category": "course"}
+        pad = {"padx": 8, "pady": 6}
+        frm = ttk.Frame(self, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        self.v_day = tk.StringVar(value=WEEKDAYS[e["day"]])
+        self.v_title = tk.StringVar(value=e["title"])
+        self.v_start = tk.StringVar(value=e["start"])
+        self.v_end = tk.StringVar(value=e["end"])
+        self.v_place = tk.StringVar(value=e.get("place", ""))
+        cats = dict(DEFAULT_THEME["categories"])
+        cats.update(parent.data.get("theme", {}).get("categories", {}) or {})
+        labels = {v.get("label", k): k for k, v in cats.items()} or {"课程": "course"}
+        self.cat_map = labels
+        cur_label = next((k for k, v in labels.items()
+                          if v == e.get("category")), list(labels)[0])
+        self.v_cat = tk.StringVar(value=cur_label)
+
+        rows = [("星期", ttk.Combobox(frm, textvariable=self.v_day, values=WEEKDAYS,
+                                    state="readonly", width=10)),
+                ("标题", ttk.Entry(frm, textvariable=self.v_title, width=28)),
+                ("开始", ttk.Entry(frm, textvariable=self.v_start, width=10)),
+                ("结束", ttk.Entry(frm, textvariable=self.v_end, width=10)),
+                ("地点", ttk.Entry(frm, textvariable=self.v_place, width=28)),
+                ("分类", ttk.Combobox(frm, textvariable=self.v_cat,
+                                    values=list(labels), state="readonly", width=10))]
+        for r, (label, widget) in enumerate(rows):
+            ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w", **pad)
+            widget.grid(row=r, column=1, sticky="w", **pad)
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=len(rows), column=0, columnspan=2, pady=(12, 0))
+        ttk.Button(btns, text="确定", command=self.ok).pack(side="left")
+        ttk.Button(btns, text="取消", command=self.destroy).pack(side="left", padx=8)
+
+        self.bind("<Return>", lambda ev: self.ok())
+        self.bind("<Escape>", lambda ev: self.destroy())
+        self.after(50, lambda: self.focus_force())
+
+    def ok(self):
+        s = norm_hm(self.v_start.get())
+        t = norm_hm(self.v_end.get())
+        title = self.v_title.get().strip()
+        if not title:
+            messagebox.showerror("缺少标题", "标题不能为空", parent=self)
+            return
+        if not s or not t:
+            messagebox.showerror("时间格式错误", "时间应形如 08:30", parent=self)
+            return
+        if parse_hm(t) <= parse_hm(s):
+            messagebox.showerror("时间错误", "结束时间要晚于开始时间", parent=self)
+            return
+        result = {
+            "day": WEEKDAYS.index(self.v_day.get()),
+            "title": title,
+            "start": s,
+            "end": t,
+            "place": self.v_place.get().strip(),
+            "category": self.cat_map.get(self.v_cat.get(), "course"),
+        }
+        self.callback(result, self.index)
+        self.destroy()
 
 
 def main():
