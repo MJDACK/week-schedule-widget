@@ -500,6 +500,7 @@ class WeekWidget:
         x = int(self.state.get("x", 200))
         y = int(self.state.get("y", 60))
         self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self._clamp_to_screen()
 
         self.canvas = tk.Canvas(self.root, highlightthickness=0,
                                 bg=DEFAULT_THEME["bg"], bd=0)
@@ -796,6 +797,32 @@ class WeekWidget:
         return size
 
     # ------------------------------------------------------------ 交互
+    def _clamp_to_screen(self):
+        """上次退出时如果位置/尺寸落在屏幕外，拉回来，免得看不见"""
+        try:
+            self.root.update_idletasks()
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            if sys.platform == "win32":
+                import ctypes
+                user32 = ctypes.windll.user32
+                vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+                vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+            else:
+                vx, vy, vw, vh = 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            x, y = self.root.winfo_x(), self.root.winfo_y()
+            if w > vw:
+                w = vw
+            if h > vh:
+                h = vh
+            nx = min(max(x, vx), vx + vw - w)
+            ny = min(max(y, vy), vy + vh - h)
+            if (nx, ny, w, h) != (x, y, self.root.winfo_width(), self.root.winfo_height()):
+                self.root.geometry(f"{w}x{h}+{nx}+{ny}")
+                self.state.update(x=nx, y=ny, w=w, h=h)
+                save_state(self.state)
+        except Exception:
+            pass
+
     def on_configure(self, e):
         """拖动窗口时会连发 Configure，合并成一次重绘"""
         size = (e.width, e.height)
