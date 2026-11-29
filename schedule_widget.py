@@ -528,7 +528,7 @@ class WeekWidget:
         self.canvas.bind("<MouseWheel>", self.on_wheel)
         self.canvas.bind("<Button-4>", lambda e: self.wheel and self.shift_week(-1))
         self.canvas.bind("<Button-5>", lambda e: self.wheel and self.shift_week(1))
-        self.canvas.bind("<Configure>", lambda e: self.draw())
+        self.canvas.bind("<Configure>", self.on_configure)
 
         self.mode = None
         self.origin = None
@@ -539,6 +539,13 @@ class WeekWidget:
         self.tip = None
         self.tip_title = None
         self.tip_body = None
+        self._cursor = ""
+        self._last_size = None
+        self._resize_job = None
+        self._resizing = False
+        self._now_ids = []
+        self._grid = None
+        self._drawn_date = None
 
         self.load()
         self.tick()
@@ -614,7 +621,9 @@ class WeekWidget:
         px = grid_h / ((h1 - h0) * 60)
 
         self.rrect(c, pad - 6, pad - 6, W - pad + 6, H - pad + 6, 14,
-                   fill=t["card"], outline=t["border"])
+                   fill=t["card"], outline=t["border"]) if not self._resizing else \
+            c.create_rectangle(pad - 6, pad - 6, W - pad + 6, H - pad + 6,
+                               fill=t["card"], outline=t["border"])
 
         span = (start + datetime.timedelta(days=6)).strftime("%m.%d")
         head_txt = f"{wk.get('label', '')} · {start.strftime('%m.%d')} – {span}"
@@ -636,6 +645,8 @@ class WeekWidget:
         for i in range(7):
             d = start + datetime.timedelta(days=i)
             cx = pad + gutter + i * col_w + col_w / 2
+            if self._resizing:
+                continue
             c.create_text(cx, pad + title_h + head_h * 0.30, text=WEEKDAYS[i],
                           fill=t["today"] if i == today_idx else t["ink"],
                           font=(FONT, -day_size, "bold"))
@@ -650,8 +661,9 @@ class WeekWidget:
         for hh in range(h0, h1 + 1):
             y = grid_top + (hh - h0) * 60 * px
             c.create_line(pad + 2, y, W - pad - 2, y, fill=t["line"], dash=(2, 4))
-            c.create_text(pad + gutter - 6, y - 2, anchor="e", text=f"{hh:02d}",
-                          fill=t["muted"], font=(FONT, -hour_size))
+            if not self._resizing:
+                c.create_text(pad + gutter - 6, y - 2, anchor="e", text=f"{hh:02d}",
+                              fill=t["muted"], font=(FONT, -hour_size))
         for i in range(8):
             x = pad + gutter + i * col_w
             c.create_line(x, grid_top, x, grid_top + grid_h, fill=t["line"])
@@ -675,14 +687,10 @@ class WeekWidget:
             self.block(c, x1, y1, x2, y2, e, cat, i in conflicts)
             self._hit.append((x1, y1, x2, y2, e))
 
-        now = datetime.datetime.now()
-        if h0 <= now.hour < h1:
-            ny = grid_top + ((now.hour - h0) * 60 + now.minute) * px
-            c.create_line(pad + gutter, ny, W - pad - 2, ny, fill=t["now"], width=2)
-            if today_idx >= 0:
-                cx = pad + gutter + today_idx * col_w + 3
-                c.create_oval(cx - 3, ny - 3, cx + 3, ny + 3,
-                              fill=t["now"], outline="")
+        self._grid = (grid_top, pad, gutter, col_w, px, h0, h1, today_idx, W, H)
+        self._drawn_date = datetime.date.today()
+        self._now_ids = []
+        self._draw_now()
 
         # 底部提示：冲突数量 / 周序号
         tip = ""
@@ -705,10 +713,24 @@ class WeekWidget:
                           fill=t["line"], width=2)
 
     def block(self, c, x1, y1, x2, y2, e, cat, conflict=False):
+        if self._resizing:
+            c.create_rectangle(x1, y1, x2, y2, fill=cat["fill"], outline="")
+            c.create_rectangle(x1, y1 + 4, x1 + 4, y2 - 4, fill=cat["bar"], outline="")
+            if conflict:
+                c.create_rectangle(x1, y1, x2, y2,
+                                   outline=self.theme["conflict"], width=2)
+            return
         self.rrect(c, x1, y1, x2, y2, max(4, (x2 - x1) * 0.06),
                    fill=cat["fill"], outline="")
         bar_w = max(3, min(5, (x2 - x1) * 0.045))
         c.create_rectangle(x1, y1 + 4, x1 + bar_w, y2 - 4, fill=cat["bar"], outline="")
+
+        # 拖动缩放时只画色块，不排文字，省掉 80% 的绘制开销
+        if self._resizing:
+            if conflict:
+                c.create_rectangle(x1, y1, x2, y2,
+                                   outline=self.theme["conflict"], width=2)
+            return
 
         inner_x = x1 + bar_w + 3
         avail_w = x2 - inner_x - 3
@@ -774,6 +796,23 @@ class WeekWidget:
         return size
 
     # ------------------------------------------------------------ 交互
+    def on_configure(self, e):
+        """拖动窗口时会连发 Configure，合并成一次重绘"""
+        size = (e.width, e.height)
+        if size == self._last_size:
+            return
+        self._last_size = size
+        if self._resize_job is not None:
+            try:
+                self.root.after_cancel(self._resize_job)
+            except Exception:
+                pass
+        self._resize_job = self.root.after(30, self._flush_resize)
+
+    def _flush_resize(self):
+        self._resize_job = None
+        self.draw()
+
     def zone_at(self, e):
         """判断鼠标落在哪个边框/角落，四边四角都能拉"""
         W, H = self.size()
@@ -804,7 +843,10 @@ class WeekWidget:
 
     def on_hover(self, e):
         zone = self.zone_at(e)
-        self.canvas.configure(cursor=CURSOR.get(zone, ""))
+        cur = CURSOR.get(zone, "")
+        if cur != self._cursor:
+            self.canvas.configure(cursor=cur)
+            self._cursor = cur
         if self.mode:
             return
         ev = None
@@ -901,6 +943,7 @@ class WeekWidget:
             self.root.geometry(f"+{wx + e.x_root - x0}+{wy + e.y_root - y0}")
         else:
             x0, y0, wx, wy, w0, h0, zone = self.origin
+            self._resizing = True
             dx, dy = e.x_root - x0, e.y_root - y0
             w, h, x, y = w0, h0, wx, wy
             if "e" in zone:
@@ -921,6 +964,7 @@ class WeekWidget:
         # 只有真的拖过右下角才改尺寸，避免启动时的杂散事件把尺寸写坏
         if self.mode == "resize":
             self.state.update(w=self.root.winfo_width(), h=self.root.winfo_height())
+            self._resizing = False
         self.state.update(x=self.root.winfo_x(), y=self.root.winfo_y())
         save_state(self.state)
         self.mode = None
@@ -986,9 +1030,36 @@ class WeekWidget:
         messagebox.showinfo("已导出", f"已保存到：\n{path}", parent=self.root)
         return path
 
+    def _draw_now(self):
+        """只重画当前时间那条线，避免每分钟整屏重绘"""
+        if not self._grid:
+            return
+        c = self.canvas
+        for i in self._now_ids:
+            c.delete(i)
+        self._now_ids = []
+        grid_top, pad, gutter, col_w, px, h0, h1, today_idx, W, H = self._grid
+        now = datetime.datetime.now()
+        if not (h0 <= now.hour < h1):
+            return
+        ny = grid_top + ((now.hour - h0) * 60 + now.minute) * px
+        self._now_ids.append(c.create_line(pad + gutter, ny, W - pad - 2, ny,
+                                           fill=self.theme["now"], width=2))
+        if today_idx >= 0:
+            cx = pad + gutter + today_idx * col_w + 3
+            self._now_ids.append(c.create_oval(cx - 3, ny - 3, cx + 3, ny + 3,
+                                               fill=self.theme["now"], outline=""))
+
     def tick(self):
-        self.draw()
-        self.root.after(60000, self.tick)
+        """每分钟对齐刷新一次时间线；跨天才整屏重绘"""
+        try:
+            if self._drawn_date != datetime.date.today():
+                self.draw()
+            else:
+                self._draw_now()
+        finally:
+            now = datetime.datetime.now()
+            self.root.after(int((60 - now.second) * 1000) + 50, self.tick)
 
     def run(self):
         self.root.mainloop()
