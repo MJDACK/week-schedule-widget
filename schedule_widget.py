@@ -66,6 +66,14 @@ def parse_hm(s):
     return int(h) * 60 + int(m)
 
 
+def est_width(text, size):
+    """粗略估算文本宽度（中文按一个字号、西文按 0.55 个字号）"""
+    w = 0.0
+    for ch in text:
+        w += size * (1.0 if ord(ch) > 0x2E80 else 0.55)
+    return w
+
+
 def load_json(path, fallback=None):
     try:
         # utf-8-sig：兼容记事本/部分编辑器写入的 BOM
@@ -261,6 +269,11 @@ class WeekWidget:
 
         name_size = max(8, round((x2 - x1) * 0.155))
         name_size = min(name_size, max(8, round(avail_h * 0.45)))
+        # 优先单行：缩到基线的 70% 仍放不下才允许折行
+        s = name_size
+        while s > max(8, name_size * 0.7) and est_width(e["title"], s) > avail_w:
+            s -= 1
+        name_size = s
         item = None
         for s in range(name_size, 7, -1):
             item = c.create_text(inner_x, y1 + 4, anchor="nw", text=e["title"],
