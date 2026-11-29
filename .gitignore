@@ -1,0 +1,18 @@
+# 个人数据：绝不进仓库
+data.json
+my-*.json
+*.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+
+# 运行状态
+state.json
