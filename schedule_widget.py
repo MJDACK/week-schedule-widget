@@ -718,7 +718,8 @@ class WeekWidget:
         title_h = max(22, round(H * 0.026))
         head_h = max(28, round(H * 0.034))
         grid_top = pad + title_h + head_h
-        grid_h = H - grid_top - pad * 0.8
+        tip_h = max(18, round(H * 0.024))       # 底部留给"冲突统计 / 第几周"
+        grid_h = H - grid_top - tip_h - pad * 0.6
         px = grid_h / ((h1 - h0) * 60)
 
         self.rrect(c, pad - 6, pad - 6, W - pad + 6, H - pad + 6, 14,
@@ -800,9 +801,9 @@ class WeekWidget:
         if len(self.doc["weeks"]) > 1:
             tip = (tip + "    " if tip else "") + f"{self.week_i + 1}/{len(self.doc['weeks'])} 周"
         if tip:
-            c.create_text(W - pad - 2, H - pad - 4, anchor="se", text=tip,
+            c.create_text(W - pad - 2, grid_top + grid_h + 3, anchor="ne", text=tip,
                           fill=t["conflict"] if self._conf else t["muted"],
-                          font=(FONT, -max(7, round(W * 0.012))))
+                          font=(FONT, -max(8, round(W * 0.013))))
 
         # 四角缩放手柄提示
         k = 10
